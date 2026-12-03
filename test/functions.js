@@ -533,6 +533,39 @@
     _.delay(function(){ assert.strictEqual(counter, 0, 'incr was not called'); done(); }, 96);
   });
 
+  QUnit.test('debounce flush and cancel clean up shared state', function(assert) {
+    assert.expect(7);
+    var done = assert.async();
+    var calls = [];
+    var debounced = _.debounce(function(word){
+      calls.push(word);
+      return calls.length;
+    }, 64);
+
+    debounced('a');
+    debounced('ab');
+    assert.ok(debounced.pending(), 'reports a pending execution');
+    var result = debounced.flush();
+    assert.deepEqual(calls, ['ab'], 'flush runs the queued call immediately with the latest arguments');
+    assert.strictEqual(result, 1, 'flush returns the result of the immediate execution');
+
+    _.delay(function(){
+      assert.deepEqual(calls, ['ab'], 'flushed arguments are not fired again when the wait window elapses');
+
+      debounced('x');
+      debounced('xy');
+      debounced.cancel();
+      assert.notOk(debounced.pending(), 'cancel clears the pending execution');
+
+      debounced('z');
+      _.delay(function(){
+        assert.deepEqual(calls, ['ab', 'z'], 'cancelled arguments are not carried into the next call');
+        assert.notOk(debounced.pending(), 'wait window has elapsed');
+        done();
+      }, 160);
+    }, 160);
+  });
+
   QUnit.test('debounce asap', function(assert) {
     assert.expect(6);
     var done = assert.async();

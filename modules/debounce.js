@@ -1,40 +1,49 @@
 import restArguments from './restArguments.js';
 import now from './now.js';
+import rateLimitState from './_rateLimitState.js';
 
 // When a sequence of calls of the returned function ends, the argument
 // function is triggered. The end of a sequence is defined by the `wait`
 // parameter. If `immediate` is passed, the argument function will be
 // triggered at the beginning of the sequence instead of at the end.
 export default function debounce(func, wait, immediate) {
-  var timeout, previous, args, result, context;
+  var state = rateLimitState(func);
 
   var later = function() {
-    var passed = now() - previous;
+    var passed = now() - state.previous;
     if (wait > passed) {
-      timeout = setTimeout(later, wait - passed);
+      state.timeout = setTimeout(later, wait - passed);
     } else {
-      timeout = null;
-      if (!immediate) result = func.apply(context, args);
+      state.timeout = null;
+      if (!immediate) state.invoke();
       // This check is needed because `func` can recursively invoke `debounced`.
-      if (!timeout) args = context = null;
+      if (!state.timeout) state.args = state.context = null;
     }
   };
 
   var debounced = restArguments(function(_args) {
-    context = this;
-    args = _args;
-    previous = now();
-    if (!timeout) {
-      timeout = setTimeout(later, wait);
-      if (immediate) result = func.apply(context, args);
+    state.context = this;
+    state.args = _args;
+    state.previous = now();
+    if (!state.pending()) {
+      state.timeout = setTimeout(later, wait);
+      if (immediate) state.invoke();
     }
-    return result;
+    return state.result;
   });
 
-  debounced.cancel = function() {
-    clearTimeout(timeout);
-    timeout = args = context = null;
+  // Immediately runs the queued call, if there is one, and restarts the
+  // wait window from this moment. Returns the latest result.
+  debounced.flush = function() {
+    if (state.pending()) {
+      state.previous = now();
+      state.invoke();
+    }
+    return state.result;
   };
+
+  debounced.cancel = state.cancel;
+  debounced.pending = state.pending;
 
   return debounced;
 }

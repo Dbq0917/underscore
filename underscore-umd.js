@@ -1229,48 +1229,97 @@
   // cleared.
   var defer = partial(delay, _$1, 1);
 
+  // Shared state for `debounce` and `throttle`: the pending timer, the
+  // timestamp of the previous call, the queued arguments and context, and
+  // the latest result. Keeping these together in one place ensures that
+  // invocation, `cancel` and `flush` always observe — and clear — the same
+  // state, so a cancelled or flushed call can never leak stale arguments
+  // into the next one.
+  function rateLimitState(func) {
+    var state = {
+      timeout: null,
+      previous: 0,
+      args: null,
+      context: null,
+      result: void 0
+    };
+
+    // Runs `func` with the queued arguments and returns the latest result.
+    // The queue is cleared before `func` runs, so that a recursive call
+    // from within `func` starts from a clean slate instead of being
+    // overwritten afterwards.
+    state.invoke = function() {
+      var args = state.args, context = state.context;
+      state.args = state.context = null;
+      if (args) state.result = func.apply(context, args);
+      return state.result;
+    };
+
+    // Whether a call is still queued, waiting for its timer to fire.
+    state.pending = function() {
+      return state.timeout !== null;
+    };
+
+    // Clears the timer along with the queued arguments, so that nothing is
+    // left behind for the next call.
+    state.cancel = function() {
+      clearTimeout(state.timeout);
+      state.timeout = null;
+      state.previous = 0;
+      state.args = state.context = null;
+    };
+
+    return state;
+  }
+
   // Returns a function, that, when invoked, will only be triggered at most once
   // during a given window of time. Normally, the throttled function will run
   // as much as it can, without ever going more than once per `wait` duration;
   // but if you'd like to disable the execution on the leading edge, pass
   // `{leading: false}`. To disable execution on the trailing edge, ditto.
   function throttle(func, wait, options) {
-    var timeout, context, args, result;
-    var previous = 0;
+    var state = rateLimitState(func);
     if (!options) options = {};
 
     var later = function() {
-      previous = options.leading === false ? 0 : now();
-      timeout = null;
-      result = func.apply(context, args);
-      if (!timeout) context = args = null;
+      state.previous = options.leading === false ? 0 : now();
+      state.timeout = null;
+      state.invoke();
     };
 
     var throttled = function() {
       var _now = now();
-      if (!previous && options.leading === false) previous = _now;
-      var remaining = wait - (_now - previous);
-      context = this;
-      args = arguments;
+      if (!state.previous && options.leading === false) state.previous = _now;
+      var remaining = wait - (_now - state.previous);
+      state.context = this;
+      state.args = arguments;
       if (remaining <= 0 || remaining > wait) {
-        if (timeout) {
-          clearTimeout(timeout);
-          timeout = null;
+        if (state.pending()) {
+          clearTimeout(state.timeout);
+          state.timeout = null;
         }
-        previous = _now;
-        result = func.apply(context, args);
-        if (!timeout) context = args = null;
-      } else if (!timeout && options.trailing !== false) {
-        timeout = setTimeout(later, remaining);
+        state.previous = _now;
+        state.invoke();
+      } else if (!state.pending() && options.trailing !== false) {
+        state.timeout = setTimeout(later, remaining);
       }
-      return result;
+      return state.result;
     };
 
-    throttled.cancel = function() {
-      clearTimeout(timeout);
-      previous = 0;
-      timeout = context = args = null;
+    // Immediately runs the queued trailing call, if there is one, and
+    // restarts the wait window from this moment. Returns the latest result.
+    throttled.flush = function() {
+      if (state.pending()) {
+        clearTimeout(state.timeout);
+        state.timeout = null;
+        state.previous = options.leading === false ? 0 : now();
+        state.invoke();
+      }
+      return state.result;
     };
+
+    throttled.cancel = state.cancel;
+    throttled.pending = state.pending;
 
     return throttled;
   }
@@ -1280,35 +1329,43 @@
   // parameter. If `immediate` is passed, the argument function will be
   // triggered at the beginning of the sequence instead of at the end.
   function debounce(func, wait, immediate) {
-    var timeout, previous, args, result, context;
+    var state = rateLimitState(func);
 
     var later = function() {
-      var passed = now() - previous;
+      var passed = now() - state.previous;
       if (wait > passed) {
-        timeout = setTimeout(later, wait - passed);
+        state.timeout = setTimeout(later, wait - passed);
       } else {
-        timeout = null;
-        if (!immediate) result = func.apply(context, args);
+        state.timeout = null;
+        if (!immediate) state.invoke();
         // This check is needed because `func` can recursively invoke `debounced`.
-        if (!timeout) args = context = null;
+        if (!state.timeout) state.args = state.context = null;
       }
     };
 
     var debounced = restArguments(function(_args) {
-      context = this;
-      args = _args;
-      previous = now();
-      if (!timeout) {
-        timeout = setTimeout(later, wait);
-        if (immediate) result = func.apply(context, args);
+      state.context = this;
+      state.args = _args;
+      state.previous = now();
+      if (!state.pending()) {
+        state.timeout = setTimeout(later, wait);
+        if (immediate) state.invoke();
       }
-      return result;
+      return state.result;
     });
 
-    debounced.cancel = function() {
-      clearTimeout(timeout);
-      timeout = args = context = null;
+    // Immediately runs the queued call, if there is one, and restarts the
+    // wait window from this moment. Returns the latest result.
+    debounced.flush = function() {
+      if (state.pending()) {
+        state.previous = now();
+        state.invoke();
+      }
+      return state.result;
     };
+
+    debounced.cancel = state.cancel;
+    debounced.pending = state.pending;
 
     return debounced;
   }
