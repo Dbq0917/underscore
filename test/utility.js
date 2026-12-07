@@ -478,16 +478,165 @@
       'a = document.write("got you!")'
     ];
     _.each(invalidVariableNames, function(name) {
-      _.templateSettings.variable = name;
+      // Unsafe names are rejected atomically at publish time, before any
+      // template can be compiled against them; the active revision is left
+      // untouched, so the injection can never reach the compiler.
       assert.throws(function() {
-        _.template('')();
-      }, 'code injection through _.templateSettings.variable: ' + name);
-      delete _.templateSettings.variable;
+        _.templateSettings.variable = name;
+      }, 'publish rejected for variable: ' + name);
+      assert.ok(_.isUndefined(_.templateSettings.variable),
+        'active settings unchanged after rejected variable: ' + name);
     });
     var holy = QUnit.holyProperty;
     delete QUnit.holyProperty;
     assert.strictEqual(holy, 'holy', '_.template variable cannot touch global state');
     assert.ok(_.isUndefined(_.templateSettings.variable), 'cleanup');
+  });
+
+  QUnit.test('template revisions: artifacts are stamped with their revision', function(assert) {
+    var compiled = _.template('Hello <%= name %>!');
+    var current = _.currentTemplateRevision();
+    assert.strictEqual(compiled.revision, current.id,
+      'compiled template carries the active revision id');
+    assert.strictEqual(compiled.templateSettings, current.settings,
+      'compiled template references the frozen revision snapshot');
+    assert.strictEqual(compiled({name: 'world'}), 'Hello world!');
+    assert.notOk(_.isStaleTemplate(compiled), 'fresh template is not stale');
+  });
+
+  QUnit.test('template revisions: publish retires old artifacts atomically', function(assert) {
+    var oldTemplate = _.template('v=<%= v %>');
+    var oldRevision = _.currentTemplateRevision().id;
+
+    var next = _.configureTemplateSettings({
+      evaluate: /\{\{([\s\S]+?)\}\}/g,
+      interpolate: /\{\{=([\s\S]+?)\}\}/g,
+      escape: /\{\{-([\s\S]+?)\}\}/g
+    }, 'mustache-ish');
+
+    assert.notStrictEqual(next.id, oldRevision, 'a new revision id is issued');
+    assert.ok(Object.isFrozen(next.settings), 'published settings are frozen');
+    assert.ok(_.isStaleTemplate(oldTemplate),
+      'templates compiled under the previous revision are stale');
+    assert.ok(_.contains(_.pluck(_.staleTemplates(), 'revision'), oldRevision),
+      'stale artifacts are discoverable for forensics');
+    assert.throws(function() {
+      oldTemplate({v: 1});
+    }, function(error) {
+      return error.name === 'TemplateRevisionError';
+    }, 'a stale template refuses to render with the retired revision');
+
+    var newTemplate = _.template('v={{= v }}');
+    assert.strictEqual(newTemplate.revision, next.id);
+    assert.strictEqual(newTemplate({v: 1}), 'v=1');
+  });
+
+  QUnit.test('template revisions: invalid settings never become active', function(assert) {
+    var before = _.currentTemplateRevision();
+
+    assert.throws(function() {
+      _.configureTemplateSettings({interpolate: 'not-a-regex'});
+    }, TypeError, 'non-RegExp delimiters are rejected');
+
+    assert.throws(function() {
+      // The mistyped escape marker would compile fine and render blank under
+      // the old mutable-settings behavior.
+      _.configureTemplateSettings({
+        evaluate: /<%([\s\S]+?)%>/g,
+        interpolate: /<%=([\s\S]+?)%>/g,
+        escape: /<%--([\s\S]+?)%>/g
+      });
+    }, 'a typo in an escape delimiter is rejected before publish');
+
+    assert.throws(function() {
+      _.configureTemplateSettings({variable: 'a = evil(), obj'});
+    }, 'an unsafe variable name is rejected before publish');
+
+    assert.strictEqual(_.currentTemplateRevision().id, before.id,
+      'failed publishes do not move the active revision pointer');
+    assert.strictEqual(_.template('<%= v %>')({v: 'ok'}), 'ok',
+      'compiles after a failed publish still use the last good revision');
+  });
+
+  QUnit.test('template revisions: no half-new / half-old intermediate state', function(assert) {
+    var candidate = {
+      evaluate: /\[\[([\s\S]+?)\]\]/g,
+      interpolate: /\[\[=([\s\S]+?)\]\]/g,
+      escape: /\[\[-([\s\S]+?)\]\]/g
+    };
+    var revision = _.configureTemplateSettings(candidate);
+    assert.strictEqual(revision.settings.evaluate, candidate.evaluate);
+    assert.strictEqual(revision.settings.interpolate, candidate.interpolate);
+    assert.strictEqual(revision.settings.escape, candidate.escape);
+
+    // Every reader sees the same whole snapshot; the frozen object cannot be
+    // mutated into a partial configuration.
+    var view = _.templateSettings;
+    assert.strictEqual(view.evaluate, candidate.evaluate);
+    assert.throws(function() {
+      'use strict';
+      view.interpolate = /x/g;
+    }, 'the published snapshot rejects in-place mutation');
+    assert.strictEqual(_.templateSettings.interpolate, candidate.interpolate);
+  });
+
+  QUnit.test('template revisions: rollback restores one consistent revision', function(assert) {
+    var base = _.currentTemplateRevision();
+    var baseTemplate = _.template('v=<%= v %>');
+
+    _.configureTemplateSettings({
+      interpolate: /\{\{=(.+?)\}\}/g
+    }, 'experimental');
+    var experimental = _.template('v={{= v }}');
+    assert.strictEqual(experimental({v: 1}), 'v=1');
+
+    var restored = _.rollbackTemplateSettings(base.id);
+    assert.strictEqual(restored.id, base.id, 'rollback points at the target revision');
+    assert.strictEqual(restored.settings, base.settings,
+      'the rolled-back snapshot is the original immutable object');
+
+    var recompiled = _.template('v=<%= v %>');
+    assert.strictEqual(recompiled.revision, baseTemplate.revision,
+      'new compiles after rollback share the earlier revision id');
+    assert.strictEqual(recompiled({v: 2}), 'v=2');
+    assert.ok(_.isStaleTemplate(experimental),
+      'templates from the rolled-away revision are retired');
+    assert.throws(function() {
+      experimental({v: 1});
+    }, function(error) {
+      return error.name === 'TemplateRevisionError';
+    }, 'the rolled-away template can no longer render');
+
+    // Rolling back with no argument returns to the most recent other revision.
+    _.rollbackTemplateSettings();
+    assert.strictEqual(_.currentTemplateRevision().id, experimental.revision);
+  });
+
+  QUnit.test('template revisions: explicit per-call settings stay independent', function(assert) {
+    var standalone = _.template('Hi {{x}}', {interpolate: /\{\{(.+?)\}\}/g});
+    var revisionBefore = _.currentTemplateRevision().id;
+    assert.strictEqual(standalone.revision, null, 'standalone templates carry no revision id');
+
+    _.configureTemplateSettings({interpolate: /<<(.+?)>>/g});
+    assert.notOk(_.isStaleTemplate(standalone),
+      'global publishes do not retire explicit-settings templates');
+    assert.strictEqual(standalone({x: 'yo'}), 'Hi yo');
+    assert.notStrictEqual(_.currentTemplateRevision().id, revisionBefore);
+  });
+
+  QUnit.test('template revisions: legacy assignment publishes atomically', function(assert) {
+    var previousId = _.currentTemplateRevision().id;
+    _.templateSettings = {interpolate: /\$\$(.+?)\$\$/g};
+    var current = _.currentTemplateRevision();
+    assert.notStrictEqual(current.id, previousId, 'assignment creates a revision');
+    assert.strictEqual(_.template('$$v$$')({v: 9}), '9');
+
+    // In-place mutation/delete of the settings view is translated into a full
+    // republish rather than corrupting the active snapshot.
+    _.templateSettings.variable = 'data';
+    assert.strictEqual(_.template('$$data.x$$')({x: 'z'}), 'z');
+    delete _.templateSettings.variable;
+    assert.ok(_.isUndefined(_.templateSettings.variable));
   });
 
 }());

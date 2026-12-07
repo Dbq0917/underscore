@@ -1,35 +1,23 @@
 import defaults from './defaults.js';
 import _ from './underscore.js';
-import './templateSettings.js';
+import registry from './templateSettings.js';
+import compileTemplate from './_compileTemplate.js';
 
-// When customizing `_.templateSettings`, if you don't want to define an
-// interpolation, evaluation or escaping regex, we need one that is
-// guaranteed not to match.
-var noMatch = /(.)^/;
-
-// Certain characters need to be escaped so that they can be put into a
-// string literal.
-var escapes = {
-  "'": "'",
-  '\\': '\\',
-  '\r': 'r',
-  '\n': 'n',
-  '\u2028': 'u2028',
-  '\u2029': 'u2029'
-};
-
-var escapeRegExp = /\\|'|\r|\n|\u2028|\u2029/g;
-
-function escapeChar(match) {
-  return '\\' + escapes[match];
+// Error thrown when a compiled template is rendered after the settings
+// revision it was built from is no longer current (a later publish or a
+// rollback). Refusing to render prevents stale closures from silently
+// producing output that disagrees with the active configuration.
+function TemplateRevisionError(message) {
+  var error = new Error(message);
+  error.name = 'TemplateRevisionError';
+  return error;
 }
 
-// In order to prevent third-party code injection through
-// `_.templateSettings.variable`, we test it against the following regular
-// expression. It is intentionally a bit more liberal than just matching valid
-// identifiers, but still prevents possible loopholes through defaults or
-// destructuring assignment.
-var bareIdentifier = /^\s*(\w|\$)+\s*$/;
+// Wire the trial compiler into the registry so every proposed revision is
+// validated by actually compiling (and rendering) a sample before it is
+// published. A typo in an escape that would otherwise compile fine and render
+// blank is rejected at publish time instead.
+registry.attachTrialCompiler(compileTemplate);
 
 // JavaScript micro-templating, similar to John Resig's implementation.
 // Underscore templating handles arbitrary delimiters, preserves whitespace,
@@ -37,65 +25,42 @@ var bareIdentifier = /^\s*(\w|\$)+\s*$/;
 // NB: `oldSettings` only exists for backwards compatibility.
 export default function template(text, settings, oldSettings) {
   if (!settings && oldSettings) settings = oldSettings;
-  settings = defaults({}, settings, _.templateSettings);
 
-  // Combine delimiters into one regular expression via alternation.
-  var matcher = RegExp([
-    (settings.escape || noMatch).source,
-    (settings.interpolate || noMatch).source,
-    (settings.evaluate || noMatch).source
-  ].join('|') + '|$', 'g');
+  if (settings) {
+    // Explicit per-call settings: compile against a one-off snapshot merged
+    // over the active revision, exactly as historical callers expect. Such
+    // templates are detached from the global revision lifecycle, carry no
+    // revision id and never go stale through a publish or a rollback.
+    var merged = defaults({}, settings, _.templateSettings);
+    var standalone = compileTemplate(text, merged);
+    standalone.revision = null;
+    return standalone;
+  }
 
-  // Compile the template source, escaping string literals appropriately.
-  var index = 0;
-  var source = "__p+='";
-  text.replace(matcher, function(match, escape, interpolate, evaluate, offset) {
-    source += text.slice(index, offset).replace(escapeRegExp, escapeChar);
-    index = offset + match.length;
+  var revision = registry.current();
+  var render = compileTemplate(text, revision.settings);
 
-    if (escape) {
-      source += "'+\n((__t=(" + escape + "))==null?'':_.escape(__t))+\n'";
-    } else if (interpolate) {
-      source += "'+\n((__t=(" + interpolate + "))==null?'':__t)+\n'";
-    } else if (evaluate) {
-      source += "';\n" + evaluate + "\n__p+='";
+  // Stamp the artifact with the exact revision it was built from, so logs and
+  // callers can always tell which set of delimiters produced any output.
+  render.revision = revision.id;
+  render.templateSettings = revision.settings;
+
+  var guarded = function(data) {
+    // The guard is what makes a publish or rollback take effect for templates
+    // that were compiled earlier: once the pointer moves, the old closure can
+    // no longer render with the retired (possibly broken) revision.
+    if (registry.isStale(render)) {
+      throw TemplateRevisionError(
+        'template was compiled against revision ' + render.revision +
+        ' but the active revision is ' + registry.current().id +
+        '; recompile with _.template before rendering'
+      );
     }
-
-    // Adobe VMs need the match returned to produce the correct offset.
-    return match;
-  });
-  source += "';\n";
-
-  var argument = settings.variable;
-  if (argument) {
-    // Insure against third-party code injection. (CVE-2021-23358)
-    if (!bareIdentifier.test(argument)) throw new Error(
-      'variable is not a bare identifier: ' + argument
-    );
-  } else {
-    // If a variable is not specified, place data values in local scope.
-    source = 'with(obj||{}){\n' + source + '}\n';
-    argument = 'obj';
-  }
-
-  source = "var __t,__p='',__j=Array.prototype.join," +
-    "print=function(){__p+=__j.call(arguments,'');};\n" +
-    source + 'return __p;\n';
-
-  var render;
-  try {
-    render = new Function(argument, '_', source);
-  } catch (e) {
-    e.source = source;
-    throw e;
-  }
-
-  var template = function(data) {
-    return render.call(this, data, _);
+    return render.apply(this, arguments);
   };
-
-  // Provide the compiled source as a convenience for precompilation.
-  template.source = 'function(' + argument + '){\n' + source + '}';
-
-  return template;
+  guarded.source = render.source;
+  guarded.revision = render.revision;
+  guarded.templateSettings = render.templateSettings;
+  registry.registerArtifact(guarded);
+  return guarded;
 }

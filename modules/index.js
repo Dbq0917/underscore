@@ -83,6 +83,14 @@ export { default as escape } from './escape.js';
 export { default as unescape } from './unescape.js';
 export { default as templateSettings } from './templateSettings.js';
 export { default as template } from './template.js';
+export {
+  configureTemplateSettings,
+  rollbackTemplateSettings,
+  currentTemplateRevision,
+  templateRevisions,
+  isStaleTemplate,
+  staleTemplates
+} from './templateRevision.js';
 export { default as result } from './result.js';
 export { default as uniqueId } from './uniqueId.js';
 export { default as chain } from './chain.js';

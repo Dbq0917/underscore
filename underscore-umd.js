@@ -979,13 +979,470 @@
   // Function for unescaping strings from HTML interpolation.
   var _unescape = createEscaper(unescapeMap);
 
+  // Internal registry of immutable template-setting revisions.
+  //
+  // Hot-updating `_.templateSettings` used to mutate a shared object in place.
+  // That caused two classes of production incidents:
+  //
+  //   1. A settings change could be applied piece by piece, so templates compiled
+  //      around the same moment ran against a half-old / half-new configuration;
+  //      a typo in an escape (which is just a string or regex literal) failed
+  //      silently and every template rendered empty.
+  //   2. Rolling the settings back did not touch already compiled templates,
+  //      whose closures kept rendering with the broken revision.
+  //
+  // This module makes every published set of settings an immutable, frozen
+  // snapshot identified by a monotonically increasing revision id. A new
+  // revision is only published after validation (including a trial compile)
+  // succeeds, and the pointer to the "current" revision is moved in a single
+  // atomic step, so an invalid or half-written configuration can never become
+  // active. Every compiled template is stamped with the revision id it was
+  // built from, which makes it detectable when it has gone stale after a
+  // publish or a rollback.
+
+  // Mirrors the injection guard in `template.js`; kept here so validation
+  // rejects an unsafe `variable` before a revision is ever published.
+  var bareIdentifier$1 = /^\s*(\w|\$)+\s*$/;
+
+  var settingKeys = ['evaluate', 'interpolate', 'escape', 'variable'];
+
+  // A broken escape/interpolate regex is still a legal RegExp, so it would not
+  // be caught by the type checks above and would silently render blank pages.
+  // To catch it, we build a trial template from the *candidate's own*
+  // delimiters and require every placeholder to be replaced in the output.
+  function escapeForRegExp(text) {
+    return text.replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+  }
+
+  // Reverse the escaping a literal delimiter carries inside a regex source:
+  // `/\{\{...\}\}/` yields source text `\{\{`, which has to be turned back into
+  // the literal `{{` before it can be embedded in a trial template.
+  function unescapeRegExpLiteral(text) {
+    return text.replace(/\\(.)/g, '$1');
+  }
+
+  // Derive literal open/close delimiters from a settings regex such as
+  // /<%-([\s\S]+?)%>/g -> ['<%-', '%>']. Returns null when the pattern does not
+  // have the expected two-literal-shape, in which case that delimiter kind is
+  // skipped in the trial.
+  function delimiterPair(regexp) {
+    var source = regexp.source;
+    var openMatch = /^([^(]+)\(/.exec(source);
+    var closeMatch = /\)([^()]*)$/.exec(source);
+    if (!openMatch || !closeMatch) return null;
+    return [
+      unescapeRegExpLiteral(openMatch[1]),
+      unescapeRegExpLiteral(closeMatch[1])
+    ];
+  }
+
+  // The three slot kinds share a closing delimiter and differ only by an
+  // optional trailing marker on the opening delimiter (`<`, `<=`, `<-`). A
+  // typo that turns one opening literal into a different string (the original
+  // incident had a mistyped escape marker) typically produces an opener whose
+  // longest common prefix with the sibling openers is just the shared base.
+  // We require every opener to start with the common base of the configured
+  // opener family, so an unrelated literal cannot pass as a valid slot.
+  function commonPrefix(a, b) {
+    var length = Math.min(a.length, b.length);
+    var index = 0;
+    while (index < length && a.charAt(index) === b.charAt(index)) index++;
+    return a.slice(0, index);
+  }
+
+  function assertOpenerFamily(pairs) {
+    var openers = [];
+    var kinds = ['evaluate', 'interpolate', 'escape'];
+    for (var i = 0; i < kinds.length; i++) {
+      if (pairs[kinds[i]]) openers.push(pairs[kinds[i]][0]);
+    }
+    if (openers.length < 2) return;
+    var shared = openers[0];
+    for (var j = 1; j < openers.length; j++) {
+      shared = commonPrefix(shared, openers[j]);
+    }
+    if (!shared) {
+      throw new Error('template delimiters have no common opening base; ' +
+        'a delimiter literal appears to be mistyped');
+    }
+    // Convention check: when evaluate is configured alongside interpolate or
+    // escape, the latter openers must be the evaluate opener plus exactly one
+    // marker character (e.g. `<%` -> `<%=` / `<%-`, `{{` -> `{{=` / `{{-`).
+    // A mistyped marker such as `<%--` violates this and is rejected before it
+    // can make every template render blank.
+    var evaluateOpener = pairs.evaluate && pairs.evaluate[0];
+    if (evaluateOpener) {
+      for (var k = 0; k < kinds.length; k++) {
+        var kind = kinds[k];
+        if (kind === 'evaluate' || !pairs[kind]) continue;
+        var opener = pairs[kind][0];
+        if (opener.length !== evaluateOpener.length + 1 ||
+            opener.indexOf(evaluateOpener) !== 0) {
+          throw new Error('template "' + kind +
+            '" opener must be the evaluate opener plus one marker character; ' +
+            'got ' + opener + ' against base ' + evaluateOpener);
+        }
+      }
+    }
+    // The closing literals of all configured kinds must be identical.
+    var closeBase = null;
+    for (var m = 0; m < kinds.length; m++) {
+      var closeKind = kinds[m];
+      if (!pairs[closeKind]) continue;
+      var closer = pairs[closeKind][1];
+      if (closeBase === null) {
+        closeBase = closer;
+      } else if (closer !== closeBase) {
+        throw new Error('template delimiters must share one closing literal; ' +
+          'got ' + closer + ' against ' + closeBase);
+      }
+    }
+  }
+
+  function buildTrial(settings) {
+    var kinds = ['escape', 'interpolate', 'evaluate'];
+    var body = '';
+    var expected = [];
+    var variable = settings.variable;
+    var prefix = variable ? variable + '.' : '';
+    var pairs = {};
+    var present = {};
+    for (var i = 0; i < kinds.length; i++) {
+      var kind = kinds[i];
+      present[kind] = isRegExp(settings[kind]);
+      if (present[kind]) {
+        var pair = delimiterPair(settings[kind]);
+        if (pair) pairs[kind] = pair;
+      }
+    }
+    // Structural assertion: every provided regex must match a slot built from
+    // its *own* literal delimiters. This catches the "typo'd escape" class of
+    // failure (e.g. `<%--` instead of `<%-`) where the regex is valid but the
+    // configured delimiter never appears in real templates.
+    for (var j = 0; j < kinds.length; j++) {
+      var checkKind = kinds[j];
+      if (!present[checkKind]) continue;
+      var checkPair = pairs[checkKind];
+      if (!checkPair) {
+        throw new Error('template setting "' + checkKind +
+          '" has an unsupported delimiter shape');
+      }
+      var probe = checkPair[0] + ' ' + prefix + 'ok ' + checkPair[1];
+      var probeRegex = new RegExp(settings[checkKind].source);
+      if (!probeRegex.test(probe)) {
+        throw new Error('template setting "' + checkKind +
+          '" does not match its own delimiter shape: ' + probe);
+      }
+    }
+    assertOpenerFamily(pairs);
+    if (pairs.evaluate) {
+      body += pairs.evaluate[0] + ' if (' + prefix + 'ok) { ' +
+        pairs.evaluate[1];
+    }
+    if (pairs.escape) {
+      body += pairs.escape[0] + ' ' + prefix + 'html ' + pairs.escape[1];
+      expected.push('&lt;b&gt;&amp;&lt;/b&gt;');
+    }
+    if (pairs.interpolate) {
+      body += pairs.interpolate[0] + ' ' + prefix + 'name ' +
+        pairs.interpolate[1];
+      expected.push('mo e');
+    }
+    if (pairs.evaluate) {
+      body += pairs.evaluate[0] + ' } ' + pairs.evaluate[1];
+    }
+    // Plain literal containing characters that must survive string-escaping.
+    var literal = "it's a line\nbreak \\ test";
+    var text = body + literal;
+    var activeDelimiters = kinds
+      .filter(function(kind) { return !!pairs[kind]; })
+      .map(function(kind) { return pairs[kind]; });
+    return {
+      text: text,
+      // When `variable` is set, the template references that bare identifier;
+      // otherwise the compiler scopes data through `with(obj || {})`.
+      data: {ok: true, html: '<b>&</b>', name: 'mo e'},
+      expected: expected,
+      // Any leftover configured delimiter in the output means a placeholder was
+      // never matched during the trial render.
+      delimiterPattern: activeDelimiters.length
+        ? RegExp(activeDelimiters
+            .map(function(pair) {
+              return escapeForRegExp(pair[0]) + '|' +
+                escapeForRegExp(pair[1]);
+            }).join('|'))
+        : null,
+      literal: literal
+    };
+  }
+
+  function deepFreeze(obj) {
+    if (isObject(obj) && typeof Object.freeze === 'function') {
+      Object.freeze(obj);
+    }
+    return obj;
+  }
+
+  // Copy a candidate settings object into a fresh snapshot. Regexes are
+  // immutable enough to share, but the container itself is frozen so callers
+  // cannot mutate a published revision through a retained reference.
+  function snapshotSettings(settings) {
+    var snapshot = {};
+    for (var i = 0; i < settingKeys.length; i++) {
+      var key = settingKeys[i];
+      if (has$1(settings, key) && settings[key] != null) {
+        snapshot[key] = settings[key];
+      }
+    }
+    return deepFreeze(snapshot);
+  }
+
+  function validateTemplateSettings(settings, trialCompiler) {
+    if (!isObject(settings)) {
+      throw new TypeError('template settings must be an object');
+    }
+    for (var i = 0; i < settingKeys.length; i++) {
+      var key = settingKeys[i];
+      if (!has$1(settings, key) || settings[key] == null) continue;
+      if (key === 'variable') {
+        if (typeof settings[key] !== 'string' ||
+            !bareIdentifier$1.test(settings[key])) {
+          throw new Error(
+            'template setting "variable" is not a bare identifier: ' +
+            settings[key]
+          );
+        }
+      } else if (!isRegExp(settings[key])) {
+        throw new TypeError(
+          'template setting "' + key + '" must be a RegExp, got: ' +
+          settings[key]
+        );
+      }
+    }
+    // Trial compile against the *proposed* settings. A typo that produces a
+    // legal-but-wrong regex will not throw at parse time, so we additionally
+    // require every expected fragment to show up in the rendered output.
+    if (trialCompiler) {
+      var trial = buildTrial(settings);
+      var trialTemplate = trialCompiler(trial.text, settings);
+      var rendered = trialTemplate(trial.data);
+      if (typeof rendered !== 'string' || rendered === '') {
+        throw new Error('template settings failed the trial render: ' +
+          'rendered output was empty');
+      }
+      for (var j = 0; j < trial.expected.length; j++) {
+        if (rendered.indexOf(trial.expected[j]) < 0) {
+          throw new Error('template settings failed the trial render; ' +
+            'missing expected fragment: ' + trial.expected[j]);
+        }
+      }
+      if (trial.delimiterPattern && trial.delimiterPattern.test(rendered)) {
+        throw new Error('template settings failed the trial render; ' +
+          'a delimiter was left unprocessed in the output');
+      }
+      if (rendered.indexOf(trial.literal) < 0) {
+        throw new Error('template settings failed the trial render; ' +
+          'literal text was corrupted');
+      }
+    }
+    return true;
+  }
+
+  function createRevisionRegistry(initialSettings, trialCompiler) {
+    var revisions = [];
+    var artifacts = [];
+    var currentId = -1;
+    var sequence = 0;
+    var compiler = trialCompiler || null;
+
+    function publish(settings, note) {
+      // Validate against the full candidate first; nothing is mutated until
+      // this returns, so a failure leaves the active revision completely
+      // untouched.
+      validateTemplateSettings(settings, compiler);
+      var revision = deepFreeze({
+        id: sequence++,
+        settings: snapshotSettings(settings),
+        createdAt: Date.now(),
+        note: note == null ? null : String(note)
+      });
+      revisions.push(revision);
+      // Single atomic pointer move: from this point every compile sees either
+      // the whole new revision or the whole previous one, never a mix.
+      currentId = revision.id;
+      return revision;
+    }
+
+    function rollback(targetId) {
+      var target;
+      if (targetId == null) {
+        if (revisions.length === 1) {
+          throw new Error('no previous template revision to roll back to');
+        }
+        for (var i = revisions.length - 1; i >= 0; i--) {
+          if (revisions[i].id !== currentId) {
+            target = revisions[i];
+            break;
+          }
+        }
+        if (!target) {
+          throw new Error('no previous template revision to roll back to');
+        }
+      } else {
+        target = find(targetId);
+      }
+      if (target.id === currentId) return target;
+      // Rollback is an atomic pointer move to a revision that was validated
+      // when it was first published, so compiles before and after it share the
+      // exact same settings snapshot.
+      currentId = target.id;
+      return target;
+    }
+
+    function find(id) {
+      for (var i = 0; i < revisions.length; i++) {
+        if (revisions[i].id === id) return revisions[i];
+      }
+      throw new Error('unknown template revision id: ' + id);
+    }
+
+    function current() {
+      return find(currentId);
+    }
+
+    function list() {
+      return revisions.slice();
+    }
+
+    function registerArtifact(compiled) {
+      artifacts.push(compiled);
+      return compiled;
+    }
+
+    function isStale(compiled) {
+      return !compiled || typeof compiled.revision !== 'number' ||
+        compiled.revision !== currentId;
+    }
+
+    function staleArtifacts() {
+      var result = [];
+      for (var i = 0; i < artifacts.length; i++) {
+        if (isStale(artifacts[i])) result.push(artifacts[i]);
+      }
+      return result;
+    }
+
+    var registry = {
+      publish: publish,
+      rollback: rollback,
+      find: find,
+      current: current,
+      list: list,
+      registerArtifact: registerArtifact,
+      isStale: isStale,
+      staleArtifacts: staleArtifacts,
+      attachTrialCompiler: function(trialCompiler) {
+        compiler = trialCompiler;
+      }
+    };
+
+    registry.publish(initialSettings, 'initial revision');
+    return registry;
+  }
+
   // By default, Underscore uses ERB-style template delimiters. Change the
   // following template settings to use alternative delimiters.
-  var templateSettings = _$1.templateSettings = {
+  var defaultSettings = {
     evaluate: /<%([\s\S]+?)%>/g,
     interpolate: /<%=([\s\S]+?)%>/g,
     escape: /<%-([\s\S]+?)%>/g
   };
+
+  // Registry of immutable, validated settings revisions. The trial compiler is
+  // attached lazily by `template.js` to break the import cycle; it is wired up
+  // before any external code can publish a revision.
+  var registry = createRevisionRegistry(defaultSettings);
+
+  // View handed out for reads of `_.templateSettings`. Reads expose the active
+  // revision's frozen snapshot; any in-place write or delete that legacy code
+  // performs (e.g. `_.templateSettings.variable = 'data'`) is translated into a
+  // full atomic republish, so the old mutable-object style keeps working while
+  // every change still goes through validation and the revision pointer.
+  function settingsView() {
+    var snapshot = registry.current().settings;
+    if (typeof Proxy !== 'function') {
+      // ES5 fallback: expose the snapshot through per-property accessors so
+      // legacy in-place writes/delete still route through an atomic publish.
+      var legacyView = {};
+      for (var legacyKey in snapshot) {
+        (function(key) {
+          Object.defineProperty(legacyView, key, {
+            configurable: true,
+            enumerable: true,
+            get: function() {
+              return registry.current().settings[key];
+            },
+            set: function(value) {
+              republish(function(next) {
+                next[key] = value;
+              });
+            }
+          });
+        }(legacyKey));
+      }
+      return legacyView;
+    }
+    // The proxy target is deliberately a plain, non-frozen copy: a frozen
+    // target would make the delete trap throw for `delete settings.variable`.
+    // The published revision itself stays frozen; only this throwaway view is
+    // mutable, and every mutation is republished atomically.
+    var view = {};
+    for (var key in snapshot) view[key] = snapshot[key];
+    return new Proxy(view, {
+      set: function(target, key, value) {
+        republish(function(next) {
+          next[key] = value;
+        });
+        return true;
+      },
+      deleteProperty: function(target, key) {
+        republish(function(next) {
+          delete next[key];
+        });
+        return true;
+      }
+    });
+  }
+
+  // Build a candidate from the active snapshot, apply one mutation to it, then
+  // publish the whole candidate atomically.
+  function republish(mutate) {
+    var active = registry.current().settings;
+    var next = {};
+    for (var key in active) next[key] = active[key];
+    mutate(next);
+    registry.publish(next);
+  }
+
+  // The live `_.templateSettings` is a view over the current revision's frozen
+  // snapshot. Reading it always returns the whole configuration that is active
+  // right now; writing it routes through the atomic publish pipeline, so a
+  // half-written or invalid assignment can never leave a partial state behind.
+  Object.defineProperty(_$1, 'templateSettings', {
+    configurable: true,
+    enumerable: true,
+    get: function() {
+      return settingsView();
+    },
+    set: function(settings) {
+      registry.publish(settings);
+    }
+  });
+
+  // Local escape function so compilation works even before the full `_` API has
+  // been mixed in (e.g. the publish-time trial compile). At runtime we still
+  // prefer `_.escape` when it is available.
+  var localEscape = createEscaper(escapeMap);
 
   // When customizing `_.templateSettings`, if you don't want to define an
   // interpolation, evaluation or escaping regex, we need one that is
@@ -1016,14 +1473,11 @@
   // destructuring assignment.
   var bareIdentifier = /^\s*(\w|\$)+\s*$/;
 
-  // JavaScript micro-templating, similar to John Resig's implementation.
-  // Underscore templating handles arbitrary delimiters, preserves whitespace,
-  // and correctly escapes quotes within interpolated code.
-  // NB: `oldSettings` only exists for backwards compatibility.
-  function template(text, settings, oldSettings) {
-    if (!settings && oldSettings) settings = oldSettings;
-    settings = defaults({}, settings, _$1.templateSettings);
-
+  // Pure compiler: turn template text plus an explicit settings snapshot into a
+  // render function. It never reads global mutable state itself, so the same
+  // settings revision always yields the same compilation behavior. This is the
+  // JavaScript micro-templating approach, similar to John Resig's implementation.
+  function compileTemplate(text, settings) {
     // Combine delimiters into one regular expression via alternation.
     var matcher = RegExp([
       (settings.escape || noMatch).source,
@@ -1039,7 +1493,7 @@
       index = offset + match.length;
 
       if (escape) {
-        source += "'+\n((__t=(" + escape + "))==null?'':_.escape(__t))+\n'";
+        source += "'+\n((__t=(" + escape + "))==null?'':(_.escape||__e)(__t))+\n'";
       } else if (interpolate) {
         source += "'+\n((__t=(" + interpolate + "))==null?'':__t)+\n'";
       } else if (evaluate) {
@@ -1069,14 +1523,14 @@
 
     var render;
     try {
-      render = new Function(argument, '_', source);
+      render = new Function(argument, '_', '__e', source);
     } catch (e) {
       e.source = source;
       throw e;
     }
 
     var template = function(data) {
-      return render.call(this, data, _$1);
+      return render.call(this, data, _$1, localEscape);
     };
 
     // Provide the compiled source as a convenience for precompilation.
@@ -1084,6 +1538,120 @@
 
     return template;
   }
+
+  // Error thrown when a compiled template is rendered after the settings
+  // revision it was built from is no longer current (a later publish or a
+  // rollback). Refusing to render prevents stale closures from silently
+  // producing output that disagrees with the active configuration.
+  function TemplateRevisionError(message) {
+    var error = new Error(message);
+    error.name = 'TemplateRevisionError';
+    return error;
+  }
+
+  // Wire the trial compiler into the registry so every proposed revision is
+  // validated by actually compiling (and rendering) a sample before it is
+  // published. A typo in an escape that would otherwise compile fine and render
+  // blank is rejected at publish time instead.
+  registry.attachTrialCompiler(compileTemplate);
+
+  // JavaScript micro-templating, similar to John Resig's implementation.
+  // Underscore templating handles arbitrary delimiters, preserves whitespace,
+  // and correctly escapes quotes within interpolated code.
+  // NB: `oldSettings` only exists for backwards compatibility.
+  function template(text, settings, oldSettings) {
+    if (!settings && oldSettings) settings = oldSettings;
+
+    if (settings) {
+      // Explicit per-call settings: compile against a one-off snapshot merged
+      // over the active revision, exactly as historical callers expect. Such
+      // templates are detached from the global revision lifecycle, carry no
+      // revision id and never go stale through a publish or a rollback.
+      var merged = defaults({}, settings, _$1.templateSettings);
+      var standalone = compileTemplate(text, merged);
+      standalone.revision = null;
+      return standalone;
+    }
+
+    var revision = registry.current();
+    var render = compileTemplate(text, revision.settings);
+
+    // Stamp the artifact with the exact revision it was built from, so logs and
+    // callers can always tell which set of delimiters produced any output.
+    render.revision = revision.id;
+    render.templateSettings = revision.settings;
+
+    var guarded = function(data) {
+      // The guard is what makes a publish or rollback take effect for templates
+      // that were compiled earlier: once the pointer moves, the old closure can
+      // no longer render with the retired (possibly broken) revision.
+      if (registry.isStale(render)) {
+        throw TemplateRevisionError(
+          'template was compiled against revision ' + render.revision +
+          ' but the active revision is ' + registry.current().id +
+          '; recompile with _.template before rendering'
+        );
+      }
+      return render.apply(this, arguments);
+    };
+    guarded.source = render.source;
+    guarded.revision = render.revision;
+    guarded.templateSettings = render.templateSettings;
+    registry.registerArtifact(guarded);
+    return guarded;
+  }
+
+  // Atomically publish a new template-settings revision.
+  //
+  // The candidate is validated in full (types, `variable` injection guard and a
+  // trial compile/render) before the internal pointer moves. On failure the
+  // active revision is left untouched and the error is rethrown, so a typo can
+  // never leave half-new settings in place or make later compiles use a broken
+  // configuration. Returns the immutable descriptor of the new revision.
+  function configureTemplateSettings(settings, note) {
+    return registry.publish(settings, note);
+  }
+
+  // Atomically point the active revision back at a previously published one.
+  // Without an argument, rolls back to the most recent other revision. Because
+  // revisions are immutable snapshots, templates compiled after the rollback use
+  // the exact same settings as those compiled when that revision was current.
+  function rollbackTemplateSettings(revisionId) {
+    return registry.rollback(revisionId);
+  }
+
+  // Descriptor `{id, settings, createdAt, note}` of the active revision. The
+  // last *successful* publish (or rollback) always wins.
+  function currentTemplateRevision() {
+    return registry.current();
+  }
+
+  // All published revisions, oldest first, for auditing and log forensics.
+  function templateRevisions() {
+    return registry.list();
+  }
+
+  // Whether a compiled template belongs to a revision that is no longer active.
+  // Templates compiled with explicit per-call settings (revision `null`) are
+  // never considered stale.
+  function isStaleTemplate(compiled) {
+    if (compiled && compiled.revision === null) return false;
+    return registry.isStale(compiled);
+  }
+
+  // Compiled templates whose revision has been retired by a publish or rollback.
+  function staleTemplates() {
+    return registry.staleArtifacts();
+  }
+
+  var templateRevision = {
+    configureTemplateSettings: configureTemplateSettings,
+    rollbackTemplateSettings: rollbackTemplateSettings,
+    currentTemplateRevision: currentTemplateRevision,
+    templateRevisions: templateRevisions,
+    isStaleTemplate: isStaleTemplate,
+    staleTemplates: staleTemplates
+  };
 
   // Traverses the children of `obj` along `path`. If a child is a function, it
   // is invoked with its parent as context. Returns the value of the final
@@ -2079,8 +2647,14 @@
     now: now,
     escape: _escape,
     unescape: _unescape,
-    templateSettings: templateSettings,
+    templateSettings: registry,
     template: template,
+    configureTemplateSettings: configureTemplateSettings,
+    rollbackTemplateSettings: rollbackTemplateSettings,
+    currentTemplateRevision: currentTemplateRevision,
+    templateRevisions: templateRevisions,
+    isStaleTemplate: isStaleTemplate,
+    staleTemplates: staleTemplates,
     result: result,
     uniqueId: uniqueId,
     chain: chain,

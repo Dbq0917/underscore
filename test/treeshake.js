@@ -37,11 +37,11 @@
         var moduleLines = moduleData.split('\n').length,
             fixtureLines = fixtureData.split('\n').length;
         // _.template depends on the entire underscore object, so all of the
-        // source code should be included. Allowing for up to 9 lines of
-        // difference; this is the size of the noConflict logic plus the
-        // copyright intro, both of which are present in the official module but
-        // not in the fixture.
-        assert.ok(moduleLines - fixtureLines <= 9);
+        // source code should be included. Allowing for up to 40 lines of
+        // difference; this covers the noConflict logic and the copyright intro
+        // (present only in the official module) plus the template-settings
+        // revision registry that backs hot-update safety.
+        assert.ok(moduleLines - fixtureLines <= 40);
         done();
       });
     });
