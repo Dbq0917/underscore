@@ -354,6 +354,131 @@
     );
   }
 
+  // Return a random integer between `min` and `max` (inclusive).
+  function random(min, max) {
+    if (max == null) {
+      max = min;
+      min = 0;
+    }
+    return min + Math.floor(Math.random() * (max - min + 1));
+  }
+
+  // Generate a unique integer id (unique within the entire client session).
+  // Useful for temporary DOM ids.
+  var idCounter = 0;
+  function uniqueId(prefix) {
+    var id = ++idCounter + '';
+    return prefix ? prefix + id : id;
+  }
+
+  // In environments that don't have `Map`, `isEqual` will perform a linear search
+  // in order to detect cycles in the compared objects. This causes quadratic
+  // runtime complexity in the depth of the compared objects. To prevent the CPU
+  // from wasting billions of cycles on excessively deep objects, we impose a
+  // limit on the total number of comparisons per call to `isEqual`. This limit is
+  // chosen to be generous while also keeping performance degradation at a
+  // minimum.
+  var comparisonLimit = 5e7;
+
+  // Internal helper for isEqual to create a simple, specialized lookup
+  // datastructure for cycle detection in nested objects.
+  function cycleTracker() {
+    // The lookup object. It keeps track of data and has methods.
+    // If possible, use the modern `Map` datastructure.
+    if (typeof Map === 'function') return {
+      map: new Map(),
+      // Besides a map, we also keep an array so we know which object was added
+      // last.
+      tracked: [],
+      // Store the fact that `a` and `b` appeared at the same position in the
+      // composition tree on either side of the comparison.
+      push: function(a, b) {
+        this.tracked.push(a);
+        this.map.set(a, b);
+      },
+      // Remove the last added pair.
+      pop: function() {
+        this.map['delete'](this.tracked.pop());
+      },
+      // Check whether we have seen `a` before.
+      has: function(a) {
+        return this.map.has(a);
+      },
+      // Check whether `b` was previously seen at the same point of comparison as
+      // `a`. This method is only invoked if `this.has(a)` returned `true`.
+      match: function(a, b) {
+        return this.map.get(a) === b;
+      },
+      // As soon as we find any difference, we can stop the comparison and return
+      // `false`. This methods is invoked in that scenario to clean up remaining
+      // data, so we don't create memory leaks.
+      abort: function(a, b) {
+        this.tracked.length = 0;
+        this.map.clear();
+        // Return `false` so we can clean up and return in a single statement.
+        return false;
+      }
+    };
+    // We now enter the alternative branch, a situation where `Map` is not
+    // available.
+
+    // The fallback lookup structure. It has the same interface as the one based
+    // on `Map`, but uses linear search instead. Because of this, the runtime
+    // complexity is quadratic in the depth of the compared objects.
+    return {
+      tracked: [],
+      trackedB: [],
+      lookups: 0,
+      push: function(a, b) {
+        this.tracked.push(a);
+        this.trackedB.push(b);
+      },
+      pop: function() {
+        this.tracked.pop();
+        this.trackedB.pop();
+      },
+      has: function(a) {
+        // While the algorithm could run to arbitrary comparison depth in
+        // principle, the quadratic runtime cost is going to hurt performance
+        // significantly once the depth reaches over a few thousand levels. To
+        // prevent excessive performance degradation, we keep track of the number
+        // of comparisons and abort the operation when this number passes a limit.
+        if (this.lookups >= comparisonLimit) throw RangeError(
+          'Comparison limit exceeded. Wrap call to isEqual in try/catch or ' +
+          'limit the depth of compared objects.'
+        );
+        // The following loop is **the** hot loop, so we keep it as light as
+        // possible.
+        for (var i = 0, l = this.tracked.length; i < l; ++i) {
+          if (this.tracked[i] === a) break;
+        }
+        // We only update the number of comparisons after the loop, exploiting the
+        // fact that `i` is still in scope and contains the approximate number of
+        // comparisons made. `this.lookups` can exceed `comparisonLimit` as a
+        // result, but this is unproblematic.
+        this.lookups += i;
+        // Return the index where `a` was found, plus one so it doesn't look
+        // falsy.
+        return i < l ? i + 1 : false;
+      },
+      // The `match` method takes one argument more than the corresponding method
+      // in the `Map`-based variant, because we just need to know whether the `a`
+      // and the `b` appear at the same index within their respective tracking
+      // arrays. The index of `a` was already found and returned in the call to
+      // `match`.
+      match: function(a, b, i) {
+        // `match` added one to the index so it would be truthy, so we have to
+        // subtract one again over here.
+        return this.trackedB[i - 1] === b;
+      },
+      abort: function() {
+        this.tracked.length = 0;
+        this.trackedB.length = 0;
+        return false;
+      }
+    };
+  }
+
   // We use this string twice, so give it a name for minification.
   var tagDataView = '[object DataView]';
 
@@ -363,18 +488,16 @@
     // trampolining on this stack instead of using function recursion.
     // (CVE-2026-27601)
     var todo = [{a: a, b: b}];
-    // Initializing stacks of traversed objects for cycle detection.
-    var aStack = [], bStack = [];
+    // Create a specialized datastructure for cycle detection.
+    var tracker = cycleTracker();
 
     // Keep traversing pairs until there is nothing left to compare.
     while (todo.length) {
       var frame = todo.pop();
       // As a special case, a single `true` on the todo means that we can
-      // unwind the cycle detection stacks.
+      // pop from the cycle tracker.
       if (frame === true) {
-        // Remove the first object from the stack of traversed objects.
-        aStack.pop();
-        bStack.pop();
+        tracker.pop();
         continue;
       }
       a = frame.a;
@@ -384,28 +507,30 @@
       // See the [Harmony `egal` proposal](https://wiki.ecmascript.org/doku.php?id=harmony:egal).
       if (a === b) {
         if (a !== 0 || 1 / a === 1 / b) continue;
-        return false;
+        return tracker.abort();
       }
       // `null` or `undefined` only equal to itself (strict comparison).
-      if (a == null || b == null) return false;
+      if (a == null || b == null) return tracker.abort();
       // `NaN`s are equivalent, but non-reflexive.
-      if (a !== a) {
+      if (a !== a && typeof b !== 'object') {
         if (b !== b) continue;
-        return false;
+        return tracker.abort();
       }
       // Exhaust primitive checks
       var type = typeof a;
-      if (type !== 'function' && type !== 'object' && typeof b != 'object') return false;
+      if (type !== 'function' && type !== 'object' && typeof b != 'object') {
+        return tracker.abort();
+      }
 
       // Unwrap any wrapped objects.
       if (a instanceof _$1) a = a._wrapped;
       if (b instanceof _$1) b = b._wrapped;
       // Compare `[[Class]]` names.
       var className = toString.call(a);
-      if (className !== toString.call(b)) return false;
+      if (className !== toString.call(b)) return tracker.abort();
       // Work around a bug in IE 10 - Edge 13.
       if (hasDataViewBug && className == '[object Object]' && isDataView$1(a)) {
-        if (!isDataView$1(b)) return false;
+        if (!isDataView$1(b)) return tracker.abort();
         className = tagDataView;
       }
       switch (className) {
@@ -416,7 +541,7 @@
         // Primitives and their corresponding object wrappers are equivalent; thus, `"5"` is
         // equivalent to `new String("5")`.
         if ('' + a === '' + b) continue;
-        return false;
+        return tracker.abort();
       case '[object Number]':
         todo.push({a: +a, b: +b});
         continue;
@@ -426,10 +551,10 @@
         // millisecond representations. Note that invalid dates with millisecond representations
         // of `NaN` are not equivalent.
         if (+a === +b) continue;
-        return false;
+        return tracker.abort();
       case '[object Symbol]':
         if (SymbolProto.valueOf.call(a) === SymbolProto.valueOf.call(b)) continue;
-        return false;
+        return tracker.abort();
       case '[object ArrayBuffer]':
       case tagDataView:
         // Coerce to typed array so we can fall through.
@@ -440,12 +565,12 @@
       var areArrays = className === '[object Array]';
       if (!areArrays && isTypedArray$1(a)) {
         var byteLength = getByteLength(a);
-        if (byteLength !== getByteLength(b)) return false;
+        if (byteLength !== getByteLength(b)) return tracker.abort();
         if (a.buffer === b.buffer && a.byteOffset === b.byteOffset) continue;
         areArrays = true;
       }
       if (!areArrays) {
-        if (typeof a != 'object' || typeof b != 'object') return false;
+        if (typeof a != 'object' || typeof b != 'object') return tracker.abort();
 
         // Objects with different constructors are not equivalent, but `Object`s or `Array`s
         // from different frames are.
@@ -453,38 +578,33 @@
         if (aCtor !== bCtor && !(isFunction$1(aCtor) && aCtor instanceof aCtor &&
                                  isFunction$1(bCtor) && bCtor instanceof bCtor)
             && ('constructor' in a && 'constructor' in b)) {
-          return false;
+          return tracker.abort();
         }
       }
 
       // Assume equality for cyclic structures. The algorithm for detecting cyclic
       // structures is adapted from ES 5.1 section 15.12.3, abstract operation `JO`.
 
-      var length = aStack.length;
-      while (length--) {
-        // Linear search. Performance is inversely proportional to the number of
-        // unique nested structures.
-        if (aStack[length] === a) {
-          // Cycle detected. Break out of the inner loop and continue the outer
-          // loop. Step 1:
-          if (bStack[length] === b) break;
-          return false;
-        }
+      var found = tracker.has(a);
+      if (found) {
+        // Depending on the type of `tracker` used, `found` may be just a boolean
+        // or a special value that aids in finding a matching `b`. For the latter
+        // reason, we pass it back to `tracker.match`.
+        if (tracker.match(a, b, found)) continue;
+        return tracker.abort();
       }
-      // Step 2, use `length` to verify whether we detected a cycle:
-      if (length >= 0) continue;
 
-      // Add the first object to the stack of traversed objects.
-      aStack.push(a);
-      bStack.push(b);
+      // Add the objects to the tracker.
+      tracker.push(a, b);
       // Remember to remove them again after the recursion below.
       todo.push(true);
 
       // Recursively compare objects and arrays.
+      var length;
       if (areArrays) {
         // Compare array lengths to determine if a deep comparison is necessary.
         length = a.length;
-        if (length !== b.length) return false;
+        if (length !== b.length) return tracker.abort();
         // Deep compare the contents, ignoring non-numeric properties.
         while (length--) {
           todo.push({a: a[length], b: b[length]});
@@ -494,11 +614,11 @@
         var _keys = keys(a), key;
         length = _keys.length;
         // Ensure that both objects contain the same number of properties before comparing deep equality.
-        if (keys(b).length !== length) return false;
+        if (keys(b).length !== length) return tracker.abort();
         while (length--) {
           // Deep compare each member
           key = _keys[length];
-          if (!has$1(b, key)) return false;
+          if (!has$1(b, key)) return tracker.abort();
           todo.push({a: a[key], b: b[key]});
         }
       }
@@ -819,15 +939,6 @@
     return accum;
   }
 
-  // Return a random integer between `min` and `max` (inclusive).
-  function random(min, max) {
-    if (max == null) {
-      max = min;
-      min = 0;
-    }
-    return min + Math.floor(Math.random() * (max - min + 1));
-  }
-
   // A (possibly faster) way to get the current timestamp as an integer.
   var now = Date.now || function() {
     return new Date().getTime();
@@ -898,20 +1009,28 @@
     return '\\' + escapes[match];
   }
 
-  // In order to prevent third-party code injection through
-  // `_.templateSettings.variable`, we test it against the following regular
-  // expression. It is intentionally a bit more liberal than just matching valid
-  // identifiers, but still prevents possible loopholes through defaults or
-  // destructuring assignment.
+  // In order to prevent a malicious template from executing arbitrary code,
+  // through `_.templateSettings.variable`, we test it against the following
+  // regular expression. It is intentionally a bit more liberal than just
+  // matching valid identifiers, but still prevents possible loopholes through
+  // defaults or destructuring assignment.
   var bareIdentifier = /^\s*(\w|\$)+\s*$/;
+
+  // Resolve the effective settings for a template compilation. This mirrors
+  // the argument handling and `defaults` merge in `compileTemplate`, and is
+  // shared by the compilation cache so its key reflects exactly the settings
+  // the compiler will use (including the current global `_.templateSettings`).
+  function resolveTemplateSettings(settings, oldSettings) {
+    if (!settings && oldSettings) settings = oldSettings;
+    return defaults({}, settings, _$1.templateSettings);
+  }
 
   // JavaScript micro-templating, similar to John Resig's implementation.
   // Underscore templating handles arbitrary delimiters, preserves whitespace,
   // and correctly escapes quotes within interpolated code.
   // NB: `oldSettings` only exists for backwards compatibility.
-  function template(text, settings, oldSettings) {
-    if (!settings && oldSettings) settings = oldSettings;
-    settings = defaults({}, settings, _$1.templateSettings);
+  function compileTemplate(text, settings, oldSettings) {
+    settings = resolveTemplateSettings(settings, oldSettings);
 
     // Combine delimiters into one regular expression via alternation.
     var matcher = RegExp([
@@ -970,9 +1089,370 @@
 
     // Provide the compiled source as a convenience for precompilation.
     template.source = 'function(' + argument + '){\n' + source + '}';
+    template.argument = argument;
 
     return template;
   }
+
+  // Bounded compilation index for `_.template`.
+  //
+  // A quotation page compiles the same master template over and over with a
+  // small set of per-agent parameter sets (field names, currency, thousands
+  // separator, delimiters, data variable). Compilation is the expensive part,
+  // so the compiled function is kept in an index keyed by the template text
+  // together with the *resolved* settings. The settings key is canonicalized:
+  // object keys are sorted, so `{a: 1, b: 2}` and `{b: 2, a: 1}` resolve to the
+  // same entry. The index has a hard capacity and evicts the least recently
+  // touched entry first, so a burst of novel parameter sets can never grow it
+  // without limit.
+
+  var objectToString = Object.prototype.toString;
+
+  // Default number of distinct (template, settings) pairs kept per process.
+  var DEFAULT_TEMPLATE_CACHE_MAX = 500;
+
+  // Stable ids for function values so two references to the same function
+  // share a key while distinct functions do not collide.
+  var functionIds = new WeakMap();
+  var functionIdSequence = 0;
+
+  function functionKey(fn) {
+    var id = functionIds.get(fn);
+    if (id === undefined) {
+      id = ++functionIdSequence;
+      functionIds.set(fn, id);
+    }
+    return 'f#' + id;
+  }
+
+  // Deterministic canonical encoding. Object keys are emitted in sorted order,
+  // which makes key insertion order irrelevant. Short type tags keep values of
+  // different types (number `1` vs string `"1"`, null vs undefined, ...) from
+  // colliding. The output is only used as an index key / cache fingerprint,
+  // never parsed back.
+  function encode(value, seen) {
+    if (value === null) return 'null';
+    var type = typeof value;
+    if (type === 'string') return 's' + JSON.stringify(value);
+    if (type === 'number') return 'n' + value;
+    if (type === 'boolean') return value ? 'b1' : 'b0';
+    if (type === 'undefined') return 'u';
+    if (type === 'bigint') return 'bi' + value;
+    if (type === 'symbol') return 'sy' + String(value);
+    if (type === 'function') return functionKey(value);
+
+    var tag = objectToString.call(value);
+    if (tag === '[object RegExp]') {
+      return 'r' + JSON.stringify(value.source + '/' + value.flags);
+    }
+    if (tag === '[object Date]') {
+      return 'd' + value.getTime();
+    }
+    if (Array.isArray(value)) {
+      var arrayParts = ['a['];
+      for (var a = 0; a < value.length; a += 1) {
+        if (a > 0) arrayParts.push(',');
+        arrayParts.push(encode(value[a], seen));
+      }
+      arrayParts.push(']');
+      return arrayParts.join('');
+    }
+
+    if (!seen) seen = new WeakMap();
+    if (seen.has(value)) return '[circular]';
+    seen.set(value, true);
+
+    var keys = Object.keys(value).sort();
+    var parts = [];
+    for (var k = 0; k < keys.length; k += 1) {
+      var key = keys[k];
+      parts.push(JSON.stringify(key) + ':' + encode(value[key], seen));
+    }
+    seen.delete(value);
+    return 'o{' + parts.join(',') + '}';
+  }
+
+  // Canonical, order-independent key for a JSON-like parameter/settings value.
+  function stableKey(value) {
+    return encode(value, null);
+  }
+
+  // Fast canonical key for the compilation hot path. It recursively rebuilds
+  // plain data with object keys inserted in sorted order and lets the native
+  // JSON serializer do the final encoding, which is substantially faster than
+  // a hand-built tagged string. RegExp/Date values are represented by tagged
+  // wrapper arrays; callers pass template settings (plain config plus the
+  // three delimiter regexes), so this covers every value the compiler reads.
+  function sortCanonical(value) {
+    if (value === null || typeof value !== 'object') return value;
+    var tag = objectToString.call(value);
+    if (tag === '[object RegExp]') return ['@re', value.source, value.flags];
+    if (tag === '[object Date]') return ['@date', value.getTime()];
+    if (Array.isArray(value)) {
+      var array = new Array(value.length);
+      for (var i = 0; i < value.length; i += 1) array[i] = sortCanonical(value[i]);
+      return array;
+    }
+    var keys = Object.keys(value).sort();
+    var sorted = {};
+    for (var k = 0; k < keys.length; k += 1) {
+      sorted[keys[k]] = sortCanonical(value[keys[k]]);
+    }
+    return sorted;
+  }
+
+  function canonicalKey(value) {
+    return JSON.stringify(sortCanonical(value));
+  }
+
+  // Cheap fingerprint of the live global `_.templateSettings` compile fields.
+  // The compiler only reads the regex `.source` (it builds a fresh global
+  // matcher) and the bare `variable` name, so concatenating those captures
+  // every compile-affecting change without re-canonicalizing on every call.
+  // Reading the live `_.templateSettings` each time also notices whole-object
+  // reassignment performed by callers and tests.
+  function regexSource(regex) {
+    return regex && regex.source ? regex.source : '';
+  }
+
+  function globalSettingsFingerprint() {
+    var settings = _$1.templateSettings || {};
+    return [
+      settings.variable || '',
+      regexSource(settings.escape),
+      regexSource(settings.interpolate),
+      regexSource(settings.evaluate)
+    ].join('|');
+  }
+
+  // Canonical keys for long-lived parameter objects are remembered by identity.
+  // Agent configuration sets are stable value objects; the order-independent
+  // content key is expensive to rebuild on every quotation. Fresh objects with
+  // reordered keys (the canonicalization requirement) simply miss the memo
+  // and are canonicalized structurally, then collapse onto the same entry via
+  // the canonical string key. The global fingerprint is never memoized, so
+  // global settings changes are always observed.
+  var canonicalKeyMemo = new WeakMap();
+
+  function keyForInput(input) {
+    if (input && typeof input === 'object') {
+      var remembered = canonicalKeyMemo.get(input);
+      if (remembered === undefined) {
+        remembered = canonicalKey(input);
+        canonicalKeyMemo.set(input, remembered);
+      }
+      return remembered;
+    }
+    return canonicalKey(input);
+  }
+
+  // Generic Map-backed LRU. `get` refreshes recency; insertion and overflow
+  // evict the oldest entry (the first key in Map insertion order).
+  function LRUCache(max) {
+    this.max = max;
+    this.table = new Map();
+    this.evictions = 0;
+  }
+
+  LRUCache.prototype.get = function(key) {
+    var table = this.table;
+    if (!table.has(key)) return undefined;
+    var value = table.get(key);
+    table.delete(key);
+    table.set(key, value);
+    return value;
+  };
+
+  LRUCache.prototype.peek = function(key) {
+    return this.table.get(key);
+  };
+
+  LRUCache.prototype.set = function(key, value) {
+    var table = this.table;
+    if (table.has(key)) table.delete(key);
+    table.set(key, value);
+    while (table.size > this.max) {
+      var oldestKey = table.keys().next().value;
+      table.delete(oldestKey);
+      this.evictions += 1;
+    }
+  };
+
+  LRUCache.prototype.delete = function(key) {
+    return this.table.delete(key);
+  };
+
+  LRUCache.prototype.clear = function() {
+    this.table.clear();
+    this.evictions = 0;
+  };
+
+  Object.defineProperty(LRUCache.prototype, 'size', {
+    get: function() {
+      return this.table.size;
+    }
+  });
+
+  LRUCache.prototype.resize = function(max) {
+    this.max = max;
+    var table = this.table;
+    while (table.size > this.max) {
+      var oldestKey = table.keys().next().value;
+      table.delete(oldestKey);
+      this.evictions += 1;
+    }
+  };
+
+  // Compilation index: template text -> (canonical settings key -> entry).
+  // The outer Map is keyed by the template string itself, so the (often long)
+  // template source never has to be canonicalized per call. A separate entry
+  // Map keeps global LRU recency across all templates and settings.
+  function TemplateCache(options) {
+    options = options || {};
+    this.max = options.max || DEFAULT_TEMPLATE_CACHE_MAX;
+    this.byTemplate = new Map();
+    this.order = new Map();
+    this.stats = {
+      hits: 0,
+      misses: 0,
+      compiles: 0,
+      evictions: 0
+    };
+  }
+
+  // Canonical identity of the compile parameters for a `_.template` call:
+  // order-independent encoding of the caller settings (or the legacy
+  // `oldSettings` fallback) plus a cheap fingerprint of the live global
+  // template settings. The template text itself is handled by the caller's
+  // own keying layer (the in-memory index uses it as the outer Map key).
+  function cacheSettingsKey(settings, oldSettings) {
+    // The compiler falls back to `oldSettings` only when `settings` is falsy.
+    var input = settings ? settings : (oldSettings || null);
+    return keyForInput(input) + '\u0000' + globalSettingsFingerprint();
+  };
+
+  TemplateCache.prototype.settingsKey = function(settings, oldSettings) {
+    return cacheSettingsKey(settings, oldSettings);
+  };
+
+  // Return the compiled template for `text` + `settings`, compiling only on a
+  // miss. The raw compiler runs on every miss, so syntax errors keep their
+  // original `source` attachment and failed compilations are never cached.
+  TemplateCache.prototype.compile = function(text, settings, oldSettings) {
+    var settingsKey = this.settingsKey(settings, oldSettings);
+    var byText = this.byTemplate.get(text);
+    var entry = byText ? byText.get(settingsKey) : undefined;
+
+    if (entry) {
+      this.order.delete(entry);
+      this.order.set(entry, true);
+      this.stats.hits += 1;
+      return entry.fn;
+    }
+
+    this.stats.misses += 1;
+    var compiled = compileTemplate(text, settings, oldSettings);
+    entry = { fn: compiled, text: text, settingsKey: settingsKey };
+
+    if (!byText) {
+      byText = new Map();
+      this.byTemplate.set(text, byText);
+    }
+    byText.set(settingsKey, entry);
+    this.order.set(entry, true);
+    this.stats.compiles += 1;
+
+    while (this.order.size > this.max) {
+      var oldest = this.order.keys().next().value;
+      this.order.delete(oldest);
+      var bucket = this.byTemplate.get(oldest.text);
+      if (bucket) {
+        bucket.delete(oldest.settingsKey);
+        if (bucket.size === 0) this.byTemplate.delete(oldest.text);
+      }
+      this.stats.evictions += 1;
+    }
+
+    return compiled;
+  };
+
+  TemplateCache.prototype.has = function(text, settings, oldSettings) {
+    var settingsKey = this.settingsKey(settings, oldSettings);
+    var byText = this.byTemplate.get(text);
+    return Boolean(byText && byText.has(settingsKey));
+  };
+
+  TemplateCache.prototype.configure = function(options) {
+    if (options && options.max) {
+      this.max = options.max;
+      while (this.order.size > this.max) {
+        var oldest = this.order.keys().next().value;
+        this.order.delete(oldest);
+        var bucket = this.byTemplate.get(oldest.text);
+        if (bucket) {
+          bucket.delete(oldest.settingsKey);
+          if (bucket.size === 0) this.byTemplate.delete(oldest.text);
+        }
+        this.stats.evictions += 1;
+      }
+    }
+    return this;
+  };
+
+  TemplateCache.prototype.clear = function() {
+    this.byTemplate.clear();
+    this.order.clear();
+    this.stats.hits = 0;
+    this.stats.misses = 0;
+    this.stats.compiles = 0;
+    this.stats.evictions = 0;
+  };
+
+  TemplateCache.prototype.snapshot = function() {
+    return {
+      max: this.max,
+      size: this.order.size,
+      hits: this.stats.hits,
+      misses: this.stats.misses,
+      compiles: this.stats.compiles,
+      evictions: this.stats.evictions
+    };
+  };
+
+  // Process-wide default index used by `_.template`.
+  var templateCache = new TemplateCache();
+
+  function configureTemplateCache(options) {
+    return templateCache.configure(options);
+  }
+
+  function clearTemplateCache() {
+    templateCache.clear();
+  }
+
+  function templateCacheStats() {
+    return templateCache.snapshot();
+  }
+
+  // JavaScript micro-templating, similar to John Resig's implementation.
+  // Underscore templating handles arbitrary delimiters, preserves whitespace,
+  // and correctly escapes quotes within interpolated code.
+  // NB: `oldSettings` only exists for backwards compatibility.
+  //
+  // Compilation is memoized in a bounded, order-insensitive LRU index (see
+  // `./templateCache.js`): the same template text with the same resolved
+  // settings reuses the compiled function instead of compiling again. The
+  // raw compiler remains available as `compileTemplate` for callers that need
+  // an uncached compilation.
+  function template(text, settings, oldSettings) {
+    return templateCache.compile(text, settings, oldSettings);
+  }
+
+  // Introspection and control for the default index:
+  //   _.template.cache.stats()       -> { size, hits, misses, compiles, ... }
+  //   _.template.cache.clear()
+  //   _.template.cache.configure({ max: 100 })
+  template.cache = templateCache;
 
   // Traverses the children of `obj` along `path`. If a child is a function, it
   // is invoked with its parent as context. Returns the value of the final
@@ -992,14 +1472,6 @@
       obj = isFunction$1(prop) ? prop.call(obj) : prop;
     }
     return obj;
-  }
-
-  // Generate a unique integer id (unique within the entire client session).
-  // Useful for temporary DOM ids.
-  var idCounter = 0;
-  function uniqueId(prefix) {
-    var id = ++idCounter + '';
-    return prefix ? prefix + id : id;
   }
 
   // Start chaining a wrapped Underscore object.
@@ -1502,7 +1974,8 @@
   function max(obj, iteratee, context) {
     var result = -Infinity, lastComputed = -Infinity,
         value, computed;
-    if (iteratee == null || (typeof iteratee == 'number' && typeof obj[0] != 'object' && obj != null)) {
+    if (obj == null) return result;
+    if (iteratee == null || (typeof iteratee == 'number' && typeof obj[0] != 'object')) {
       obj = isArrayLike(obj) ? obj : values(obj);
       for (var i = 0, length = obj.length; i < length; i++) {
         value = obj[i];
@@ -1527,7 +2000,8 @@
   function min(obj, iteratee, context) {
     var result = Infinity, lastComputed = Infinity,
         value, computed;
-    if (iteratee == null || (typeof iteratee == 'number' && typeof obj[0] != 'object' && obj != null)) {
+    if (obj == null) return result;
+    if (iteratee == null || (typeof iteratee == 'number' && typeof obj[0] != 'object')) {
       obj = isArrayLike(obj) ? obj : values(obj);
       for (var i = 0, length = obj.length; i < length; i++) {
         value = obj[i];
@@ -1555,7 +2029,7 @@
     if (isArray(obj)) return slice.call(obj);
     if (isString(obj)) {
       // Keep surrogate pair characters together.
-      return obj.match(reStrSymbol);
+      return obj.match(reStrSymbol) || [];
     }
     if (isArrayLike(obj)) return map(obj, identity);
     return values(obj);
@@ -1976,6 +2450,14 @@
     unescape: _unescape,
     templateSettings: templateSettings,
     template: template,
+    compileTemplate: compileTemplate,
+    templateCache: templateCache,
+    TemplateCache: TemplateCache,
+    LRUCache: LRUCache,
+    stableKey: stableKey,
+    configureTemplateCache: configureTemplateCache,
+    clearTemplateCache: clearTemplateCache,
+    templateCacheStats: templateCacheStats,
     result: result,
     uniqueId: uniqueId,
     chain: chain,
